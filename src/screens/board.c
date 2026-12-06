@@ -1314,9 +1314,9 @@ static void board_tick(float dt) {
     int gone = i < vi && !r->filt, show = i == vi || i == nx || r->filt || (b->kind == 0 && i > vi && fits_below(b, vi, i)) || (b->kind == 1 && r->grid && i > vi && i <= vi + 3); /* (the Discover grid: the rows that fit, not only the next) */ if (r->closing) tween_to(&r->a, 0, 0.4f, EASE_CSS_EASEOUT); /* (its last title fades out with it, not in a flash) */ else if (gone) tween_to(&r->a, 0, 0.14f, EASE_CSS_EASEOUT); else tween_to(&r->a, show ? 1 : 0, 0.28f, EASE_CSS_EASE); tween_tick(&r->a, dt); }
 }
 /* the art a card shows: the translated poster when there is one (a card near the cursor holds its English poster
-   back for up to 0.7 s while the translation is on its way) */
+   back for up to 0.7 s while the translation is on its way); with the addon's posters asked for, always its own */
 static const char *card_art(Row *r, const Item *it, int near, char *buf, size_t cap, int *hold, int *final) {
-  *hold = 0; *final = 1; if (land(r) || !tmdb_wanted(it->id)) return NULL;
+  *hold = 0; *final = 1; if (land(r) || addon_posters() || !tmdb_wanted(it->id)) return NULL;
   const TmdbLoc *L = tmdb_loc(it->type, it->id, 1);
   if (L && L->poster && L->poster[0]) { snprintf(buf, cap, "%s", L->poster); char *p = strstr(buf, "/t/p/w500/"); if (p) memcpy(p, "/t/p/w342/", 10); return buf; }
   if (!L) *final = 0; /* nothing known yet (or nothing at all): asked again each frame, as before */
@@ -1325,7 +1325,7 @@ static const char *card_art(Row *r, const Item *it, int near, char *buf, size_t 
 }
 /* the cards' resolved pictures and words start again when the items, the lookups or the language change */
 static void prep_check(Row *r) {
-  int ld = land(r) + 2 * (LY(r) == LY_CINEMA && !WIDE(r)); /* (a row changing layout: its cards made again; Cinema's catalogs write their own words) */
+  int ld = land(r) + 2 * (LY(r) == LY_CINEMA && !WIDE(r)) + 4 * addon_posters(); /* (a row changing layout, or the poster source: its cards made again; Cinema's catalogs write their own words) */
   if (r->cp && r->ncp == r->items.n && r->cpGen == tmdb_generation() && r->cpLg == i18n_gen() && r->cpLand == ld) return;
   if (r->cp && r->ncp < r->items.n && r->cpGen == tmdb_generation() && r->cpLg == i18n_gen() && r->cpLand == ld) { /* a page came: the cards made so far stay */
     CardPrep *cp = realloc(r->cp, (size_t)r->items.n * sizeof *cp); unsigned char *st = cp ? realloc(r->cpSt, (size_t)r->items.n) : NULL;
@@ -1353,7 +1353,7 @@ static void row_prefetch(Row *r, int slot, int from, int to) {
   int cw = (int)own_w(r), ch = (int)own_h(r), fit = land(r) ? 1 : 0; /* (the card's own size: Home's size scales it whole) */
   img_prefetch_mode(1); /* (a look-ahead: after what is on screen) */
   for (int i = from; i <= to; i++) { int hold, ch2; const CardPrep *cp = row_prep(r, i, 0, &hold, &ch2); if (!cp) continue; if (r->cpSt[i] != 1) wait = 1;
-    const Item *it = &r->items.items[i]; if (r->cpSt[i] != 1 && !land(r) && tmdb_wanted(it->id) && tmdb_state(it->type, it->id, 1) == TMDB_PENDING) continue; /* its translated poster still being looked up: not the English one now (it would be fetched and decoded twice); asked once the answer is in */
+    const Item *it = &r->items.items[i]; if (r->cpSt[i] != 1 && !land(r) && !addon_posters() && tmdb_wanted(it->id) && tmdb_state(it->type, it->id, 1) == TMDB_PENDING) continue; /* its translated poster still being looked up: not the English one now (it would be fetched and decoded twice); asked once the answer is in */
     if ((!same || ch2) && cp->pre[0]) img_get_shaped(cp->pre, cw, ch, CARD_R, fit); }
   img_prefetch_mode(0);
   r->pfWait[slot] = (unsigned char)wait;
@@ -2298,7 +2298,7 @@ static void st_layout(SLay *L, int cat, int confirm) {
     for (int i = 2; i < n; i++) { int j = i - 2; si_add(L, IK_SW, 0, 80.0f * (j % 5), y + 80.0f * (j / 5), 60, 60, lb[i], v[i])->ci = j; }
     y += 80.0f * ((n - 2 + 4) / 5) - 20 + 18; L->nameY = y; y += 32; L->h = y + 26; return;
   case C_LAYOUT: for (int i = 0; i < NLAY; i++) y += si_row(L, IK_OPT, 0, y, LAY_NAME[i], LAY_VAL[i]) + 12;
-    y += si_row(L, IK_STEP, 0, y, "Size", NULL) + 12; y += si_row(L, IK_ACT, A_RESET, y, "Reset Home", NULL) + 12; break;
+    y += si_row(L, IK_STEP, 0, y, "Size", NULL) + 12; y += si_row(L, IK_SWITCH, 1, y, "Addon posters", NULL) + 12; y += si_row(L, IK_ACT, A_RESET, y, "Reset Home", NULL) + 12; break;
   case C_ROWS: y += si_row(L, IK_ACT, A_ARRANGE, y, "Arrange rows", NULL) + 12; if (home_rows_only()) y += si_row(L, IK_ACT, A_RESET, y, "Reset Home", NULL) + 12; break;
   case C_TRAILERS: { int off = !strcmp(store_get("bgTrailer", settings_look_default("bgTrailer")), "false");
     y += si_row(L, IK_SWITCH, 0, y, "On Home", NULL) + 12;
@@ -2504,6 +2504,7 @@ static int edit_key(Board *b, int k) {
   if ((k == K_LEFT || k == K_RIGHT) && t->kind == IK_STEP) { if (t->act == 0) st_scale(b, k); else st_volume(b, k); return 1; } /* (each step kept at once) */
   if (k == K_OK) {
     if (t->kind == IK_OPT || t->kind == IK_SW || t->kind == IK_TILE) st_commit(b, t);
+    else if (t->kind == IK_SWITCH && t->act == 1) { store_set("addonPosters", addon_posters() ? "false" : "true"); sound_play(SND_TOGGLE); }
     else if (t->kind == IK_SWITCH) { int on = strcmp(store_get("bgTrailer", settings_look_default("bgTrailer")), "false") != 0; store_set("bgTrailer", on ? "false" : "true"); btr_key(0); app_edit_kick(on ? -1 : 1, 0.7f); sound_play(SND_TOGGLE); } /* (off: any preview stops) */
     else if (t->kind == IK_ACT) {
       if (t->act == A_ARRANGE) arr_enter(b);
@@ -2551,7 +2552,7 @@ void edit_tick(float dt) {
   { float y = st_card_y(ED.cat, SL.h); if (ED.ch.to != SL.h) tween_to(&ED.ch, SL.h, 0.22f, EASE_SNAP); if (ED.cy.to != y) tween_to(&ED.cy, y, 0.22f, EASE_SNAP); tween_tick(&ED.ch, dt); tween_tick(&ED.cy, dt); } /* (the card's height and place follow its category) */
   if (ED.inCard && ED.sel < SL.n) { float x, y, w, h, r, f; st_focus_box(&SL.it[ED.sel], &x, &y, &w, &h, &r, &f); tween_to(&ED.fx, x, 0.16f, EASE_SNAP); tween_to(&ED.fy, y, 0.16f, EASE_SNAP); tween_to(&ED.fw, w, 0.16f, EASE_SNAP); tween_to(&ED.fh, h, 0.16f, EASE_SNAP); tween_to(&ED.fr, r, 0.16f, EASE_SNAP); tween_to(&ED.ff, f, 0.16f, EASE_SNAP); }
   tween_tick(&ED.fx, dt); tween_tick(&ED.fy, dt); tween_tick(&ED.fw, dt); tween_tick(&ED.fh, dt); tween_tick(&ED.fr, dt); tween_tick(&ED.ff, dt);
-  { int on = strcmp(store_get("bgTrailer", "true"), "false") != 0; tween_to(&ED.swk, on ? 1 : 0, 0.16f, EASE_SNAP); tween_tick(&ED.swk, dt); }
+  { int on = ED.cat == C_LAYOUT ? addon_posters() : strcmp(store_get("bgTrailer", "true"), "false") != 0; tween_to(&ED.swk, on ? 1 : 0, 0.16f, EASE_SNAP); tween_tick(&ED.swk, dt); }
   st_previews(b); }
 /* ---- drawing ---- */
 /* the rail's and the card's glass: the top bar's own liquid glass, one to one (core/app.c lg_glass: the page behind them,
@@ -2838,7 +2839,7 @@ int homeedit_demo_draw(float x, float y, float w, float h, float r, float a) {
   { float k = ED.inCard ? 1 : 0; tween_to(&ED.inK, k, 0.16f, EASE_SNAP); tween_tick(&ED.inK, dt); }
   if (ED.inCard && ED.sel < SL.n) { float fx, fy, fw, fh, fr, ff; st_focus_box(&SL.it[ED.sel], &fx, &fy, &fw, &fh, &fr, &ff); tween_to(&ED.fx, fx, 0.16f, EASE_SNAP); tween_to(&ED.fy, fy, 0.16f, EASE_SNAP); tween_to(&ED.fw, fw, 0.16f, EASE_SNAP); tween_to(&ED.fh, fh, 0.16f, EASE_SNAP); tween_to(&ED.fr, fr, 0.16f, EASE_SNAP); tween_to(&ED.ff, ff, 0.16f, EASE_SNAP); }
   tween_tick(&ED.fx, dt); tween_tick(&ED.fy, dt); tween_tick(&ED.fw, dt); tween_tick(&ED.fh, dt); tween_tick(&ED.fr, dt); tween_tick(&ED.ff, dt);
-  { int on = strcmp(store_get("bgTrailer", "true"), "false") != 0; tween_to(&ED.swk, on ? 1 : 0, 0.16f, EASE_SNAP); tween_tick(&ED.swk, dt); }
+  { int on = ED.cat == C_LAYOUT ? addon_posters() : strcmp(store_get("bgTrailer", "true"), "false") != 0; tween_to(&ED.swk, on ? 1 : 0, 0.16f, EASE_SNAP); tween_tick(&ED.swk, dt); }
   tween_set(&ED.rk, 1); tween_set(&ED.ak, 0);
   /* the Layout card: Home in the focused layout (drawn again a few times, 1 s apart, while its pictures come), the page
      dipping out and back in as it changes, as on Home */

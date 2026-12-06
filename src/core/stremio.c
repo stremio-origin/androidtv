@@ -596,6 +596,31 @@ void sb_meta(const char *type, const char *id, void (*cb)(cJSON *, void *), void
   meta_try(r);
 }
 
+/* Posters alone, from the first add-on of the person's own (not Cinemeta) that describes the title: its own small
+   table, so the metadata cache (and what a screen holds of it) is left alone. An add-on not answering in 3 s counts as
+   none, until its answer comes */
+#define NPOSTER 96
+typedef struct { char key[SB_ID + 32], url[512]; unsigned gen, serial; int pending; Uint32 at; } PosterEnt;
+static PosterEnt posterMem[NPOSTER]; static unsigned posterNext, posterSerial;
+static void on_addon_poster(int st, const unsigned char *b, size_t n, void *ud) {
+  (void)n; unsigned serial = (unsigned)(uintptr_t)ud; PosterEnt *e = &posterMem[serial % NPOSTER]; if (e->serial != serial) return;
+  e->pending = 0; cJSON *j = st >= 200 && st < 300 ? net_json(b) : NULL; const char *p = js_str(js_obj(j, "meta"), "poster", "");
+  if (strlen(p) < sizeof e->url) copy_str(e->url, sizeof e->url, p);
+  net_json_free(j);
+}
+const char *sb_addon_poster(const char *type, const char *id) {
+  char key[SB_ID + 32]; snprintf(key, sizeof key, "%s_%s", type, id); unsigned g = addon_gen();
+  for (int i = 0; i < NPOSTER; i++) { PosterEnt *e = &posterMem[i]; if (e->serial && e->gen == g && !strcmp(e->key, key)) return !e->pending ? e->url : SDL_GetTicks() - e->at > 3000 ? "" : NULL; }
+  /* the next place round (serial % NPOSTER is its index, so a late answer finds it, or finds it taken) */
+  unsigned i = posterNext++ % NPOSTER; PosterEnt *e = &posterMem[i]; memset(e, 0, sizeof *e); posterSerial++; e->serial = posterSerial * NPOSTER + i;
+  copy_str(e->key, sizeof e->key, key); e->gen = g;
+  cJSON *a = sb_addons(); const cJSON *ad;
+  if (a) cJSON_ArrayForEach(ad, a) { if (!addon_serves(ad, "meta", type, id)) continue; char base[SB_ADDON_BASE], q[SB_ADDON_Q]; addon_base(ad, base, sizeof base); if (!strcmp(base, CINEMETA)) continue; addon_query(ad, q, sizeof q);
+    char url[SB_ADDON_REQ]; addon_url(url, sizeof url, base, "meta", type, id, NULL); addon_q_add(url, sizeof url, q);
+    e->pending = 1; e->at = SDL_GetTicks(); net_get(url, on_addon_poster, (void *)(uintptr_t)e->serial); return e->pending ? NULL : e->url; }
+  return e->url;
+}
+
 /* ---- library ------------------------------------------------------------------------------- */
 static cJSON *lib_arr(void) { cJSON *l = store_node("lib"); if (!cJSON_IsObject(l)) { l = cJSON_CreateObject(); store_set_node("lib", l); } return l; } /* the library of the person in use (an extra profile's: their own file) */
 /* the account's real library (main's), whoever is in use: what the sync pulls into and pushes from, never a person's file */

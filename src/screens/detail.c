@@ -321,7 +321,7 @@ static void dc_check(void) {
   for (int k = 0; k < B_KINDS; k++) { btn_label_now(k, DC.btnLbl[k], sizeof DC.btnLbl[k], &DC.btnIcon[k]); DC.btnW[k] = text_width(DC.btnLbl[k], 26, 600, 0); } DC.mark = taste_mark(ID());
   DC.wNow = watched_now();
   { Item *it = malloc(sizeof *it); DC.cover[0] = DC.fb[0] = 0;
-    if (it) { *it = meta_item(); char pu[512]; const char *lp = js_str(D.meta, "locPoster", NULL); const char *src = lp && *lp ? lp : sb_poster_of(it, pu, sizeof pu); snprintf(DC.cover, sizeof DC.cover, "%s", src ? src : "");
+    if (it) { *it = meta_item(); char pu[512]; const char *lp = addon_posters() ? NULL : js_str(D.meta, "locPoster", NULL); const char *src = lp && *lp ? lp : sb_poster_of(it, pu, sizeof pu); snprintf(DC.cover, sizeof DC.cover, "%s", src ? src : "");
       char b[512]; const char *bu = it->background[0] ? sb_bg_small(it, b, sizeof b) : sb_poster_of(it, b, sizeof b); snprintf(DC.fb, sizeof DC.fb, "%s", bu ? bu : ""); free(it); } }
   float W = SB_W - 96; DC.name = mname(); DC.nameN = text_wrap_count(DC.name, W * 0.7f, 2, 78, 800, -1.6f);
   { char ml[200]; const char *rel = js_str(D.meta, "releaseInfo", js_str(D.meta, "year", "")); const char *rt = js_str(D.meta, "runtime", ""); const char *ir = js_str(D.meta, "imdbRating", ""); char irb[16] = "";

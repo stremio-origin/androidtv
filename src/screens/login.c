@@ -28,7 +28,7 @@ static struct {
   int revealed; double revealAt; Timer1 in;
   int done; Timer1 doneT; int left; double doneAt; int restarting; Timer1 restart;
   Nudge nudge; double t0;
-  Osk osk;
+  Osk osk; Tween up;
 } L;
 
 static void reveal(void) { if (L.revealed) return; L.revealed = 1; timer_start(&L.in, 0.79f); }
@@ -92,12 +92,18 @@ static int key(int k) {
   if ((k == K_DOWN && L.zone == 2) || (k == K_UP && L.zone == 0) || k == K_LEFT || k == K_RIGHT) { nudge_start(&L.nudge, k); return 1; }
   if (k == K_DOWN) L.zone = L.zone < 2 ? L.zone + 1 : 2;
   else if (k == K_UP) L.zone = L.zone > 0 ? L.zone - 1 : 0;
-  else if (k == K_OK) { if (L.zone < 2) { L.editing = 1; if (plat_text_input()) SDL_StartTextInput(); else osk_open(&L.osk); } else do_email(); }
+  else if (k == K_OK) { if (L.zone < 2) { L.editing = 1;
+#ifdef SB_ANDROIDTV
+      SDL_StartTextInput(); /* (Android TV's system keyboard: the app's own has no symbols for an address or a password) */
+#else
+      if (plat_text_input()) SDL_StartTextInput(); else osk_open(&L.osk);
+#endif
+    } else do_email(); }
   return 1;
 }
 static void text(const char *s) { if (!L.editing || L.done) return; char *f = L.zone ? L.pass : L.email; if (!strcmp(s, "\b")) { size_t n = strlen(f); while (n && ((unsigned char)f[n - 1] & 0xc0) == 0x80) n--; if (n) n--; f[n] = 0; return; } /* (the TV keyboard's delete: #113) */ if ((unsigned char)s[0] < 0x20) return; if (strlen(f) + strlen(s) < 127) strcat(f, s); }
 static void tick(float dt) {
-  timer_tick(&L.in, dt); nudge_tick(&L.nudge, dt); osk_tick(&L.osk, dt);
+  timer_tick(&L.in, dt); nudge_tick(&L.nudge, dt); osk_tick(&L.osk, dt); tween_to(&L.up, L.editing && !L.osk.open ? 1 : 0, 0.2f, EASE_SNAP); tween_tick(&L.up, dt);
   if (!L.revealed && app_now() >= L.revealAt) reveal();
   if (L.qrOk && !L.done && !L.renewing && app_now() - L.codeAt > 240) renew("4 minutes old");
   if (L.qrOk && !L.done && !L.pollReq && app_now() >= L.pollAt) { char u[320]; snprintf(u, sizeof u, "https://link.stremio.com/api/read?code=%s", L.code); L.pollReq = net_get(u, on_read, NULL); L.pollAt = app_now() + 2.5; }
@@ -148,6 +154,7 @@ static void draw(void) {
   { const char *ls[3] = { T("Sign in with your phone"), T("Scan the code with your camera"), L.stat }; const int px[3] = { 40, 24, 24 }, wt[3] = { 700, 400, 400 };
     for (int i = 0; i < 3; i++) { float w = text_width(ls[i], px[i], wt[i], 0); if (w > qrW) qrW = w; } float cw = text_width(L.code, 46, 800, 9) + 9; if (cw > qrW) qrW = cw; }
   float boxW = qrW + 90 + 1 + 90 + fW, boxH = qrH > fH ? qrH : fH, bx = SB_W / 2 - boxW / 2, by = SB_H / 2 - boxH / 2;
+  by -= L.up.v * 220; /* typing: the fields rise clear of the system keyboard */
   by -= L.osk.a.v * (osk_height() + 30) / 2; /* the keyboard below: the box moves up to share the screen */
   float doneK = L.done ? ease_apply(EASE_OUT, timer_x(&L.doneT) * 0.6f / 0.45f > 1 ? 1 : timer_x(&L.doneT) * 0.6f / 0.45f) : 0;
   float boxA = L.done ? 1 - (timer_x(&L.doneT) * 0.6f / 0.35f > 1 ? 1 : timer_x(&L.doneT) * 0.6f / 0.35f) : 1;

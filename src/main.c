@@ -436,6 +436,9 @@ int main(int argc, char **argv) {
           if (now - lastAt < gap || lastFrame == (unsigned)frame) continue;
           lastAt = now; lastFrame = (unsigned)frame; }
 #endif
+        /* typing: a space (from the system keyboard or its voice dictation) is text, not Play/Pause: as a key it ended the
+           typing and everything after the first word was lost */
+        if (e.key.keysym.scancode == SDL_SCANCODE_SPACE && SDL_IsTextInputActive()) continue;
         if (k == K_BACK && e.key.keysym.sym == SDLK_ESCAPE && e.type == SDL_KEYDOWN && SCR == SCR_LOGIN) app_quit();
         if (!k && e.type == SDL_KEYDOWN && SDL_IsTextInputActive() && (e.key.keysym.sym == SDLK_BACKSPACE || e.key.keysym.sym == SDLK_DELETE || e.key.keysym.scancode == SDL_SCANCODE_BACKSPACE)) { app_text("\b"); continue; } /* (#113: the TV's on-screen keyboard's delete, typing: a character off, as the remote's Back does) */
         if (k) app_key(k, e.type == SDL_KEYDOWN, e.key.repeat);
