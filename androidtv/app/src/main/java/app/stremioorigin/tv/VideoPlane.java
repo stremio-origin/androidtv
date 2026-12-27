@@ -97,7 +97,7 @@ public final class VideoPlane {
             .setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true));   /* a receiver switched on mid-film: passthrough taken again */
         /* Settings › Audio › DTS sound: Auto = the box's decoders (or passthrough) first, FFmpeg after; Convert = FFmpeg first
            (always decoded in the app); Off = the box alone */
-        DefaultRenderersFactory rf = new DefaultRenderersFactory(a)
+        DefaultRenderersFactory rf = new AudioShift.Factory(a)   /* (the sound of another file: its offset and its speed, AudioShift) */
             .setExtensionRendererMode(dtsMode == 1 ? DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER : dtsMode == 2 ? DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF : DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true);
         builtDts = dtsMode;
@@ -123,7 +123,7 @@ public final class VideoPlane {
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
             .setUserAgent("StremioOrigin/1.1 (Android TV)").setConnectTimeoutMs(20000).setReadTimeoutMs(30000);
         DefaultExtractorsFactory ex = new DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true);
-        DefaultMediaSourceFactory msf = new DefaultMediaSourceFactory(new DefaultDataSource.Factory(a, http), new MkvSeekHead.Factory(ex)); /* (Matroska: an index listed in a second SeekHead found too) */
+        msf = new DefaultMediaSourceFactory(new DefaultDataSource.Factory(a, http), new MkvSeekHead.Factory(ex)); /* (Matroska: an index listed in a second SeekHead found too) */
         player = new ExoPlayer.Builder(a, rf).setTrackSelector(selector).setLoadControl(lc).setMediaSourceFactory(msf)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS).build();
         if (rate != 1f) { applied = rate; player.setPlaybackParameters(new androidx.media3.common.PlaybackParameters(rate)); } /* (the speed kept over a new player: one let go on a small box in the background, or rebuilt for DTS) */
@@ -155,6 +155,7 @@ public final class VideoPlane {
             @Override public void onIsPlayingChanged(boolean p) { readState(); }
             @Override public void onPlayerError(PlaybackException e) {
                 MainActivity.log("[video] ev error " + e.getErrorCodeName() + " (" + e.errorCode + ")" + (e.getCause() != null ? ": " + e.getCause().getClass().getSimpleName() : ""));
+                if (extError(e)) return;
                 error = e.getErrorCodeName() + (e.getCause() != null ? ": " + e.getCause().getMessage() : ""); state = 6; changed = 1;
                 MainActivity.log("[video] " + error); MainActivity.keepScreen(false); }
             @Override public void onRenderedFirstFrame() { if (firstFrame == 0 && loadAt != 0) MainActivity.log("[video] ev first picture after " + (android.os.SystemClock.elapsedRealtime() - loadAt) + " ms"); firstFrame = 1; }
@@ -186,11 +187,12 @@ public final class VideoPlane {
     private static final List<Integer> audioIdx = new ArrayList<>(), textIdx = new ArrayList<>();
     private static void readTracks(Tracks t) {
         audioGroups.clear(); textGroups.clear(); audioIdx.clear(); textIdx.clear();
-        StringBuilder al = new StringBuilder(), tl = new StringBuilder(); int na = 0, nt = 0, cur = -1; boolean selUnsup = false; String vh0 = hdr;
+        StringBuilder al = new StringBuilder(), tl = new StringBuilder(); int na = 0, nt = 0, cur = -1, xf = -1; boolean selUnsup = false; String vh0 = hdr;
         for (Tracks.Group g : t.getGroups()) {
             for (int i = 0; i < g.length; i++) {
                 Format f = g.getTrackFormat(i);
                 if (g.getType() == C.TRACK_TYPE_AUDIO) {
+                    boolean other = extUrl != null && nz(g.getMediaTrackGroup().id).startsWith("1:"); if (other && xf < 0) xf = na; /* (MergingMediaSource names each source's groups by its place) */
                     audioGroups.add(g); audioIdx.add(i);
                     al.append(na).append('\t').append(nz(f.language)).append('\t').append(audioName(f)).append('\t').append(codec(f)).append('\t').append(f.channelCount > 0 ? f.channelCount : 0).append('\t').append(g.isTrackSupported(i) ? 1 : 0).append('\n');   /* (last: this box plays it, decoded or passed through) */
                     if (g.isTrackSelected(i)) { cur = na; if (!g.isTrackSupported(i)) selUnsup = true; }
@@ -207,8 +209,9 @@ public final class VideoPlane {
                 }
             }
         }
-        audioLines = al.toString(); textLines = tl.toString(); audioCur = cur; unsup = selUnsup ? 1 : 0;
+        audioLines = al.toString(); textLines = tl.toString(); audioCur = cur; extFirst = xf; unsup = selUnsup ? 1 : 0;
         if (!hdr.equals(vh0) || true) changed = 1;
+        extPick();
     }
     private static String nz(String s) { return s == null ? "" : s.replace('\t', ' ').replace('\n', ' '); }
     /* the sound's codec as the app's rules name it ("dts", "truehd", "eac3", "ac3", "aac"...) */
@@ -254,7 +257,109 @@ public final class VideoPlane {
     private static volatile boolean film;
     public static void setFilm(int on) { film = on != 0; }
     private static long loadAt, bufFrom; /* (the timeline: when the load was asked, when a buffering began) */
+    /* ---- the sound of another file (the audio tray's "Audio from another source"): the film's own file gives the picture,
+       the second one only its sound (AudioFrom), both read by one player on one clock. It belongs to the film loaded:
+       unload() and a load of another address end it, the same address again (an error got over) keeps it.
+       offMs: the sound later (+) or earlier (-) ---- */
+    private static DefaultMediaSourceFactory msf;
+    private static volatile String extUrl; private static volatile int extOff, extBase; private static volatile double extRate = 1; private static String extLang = ""; private static boolean extPicked, extAuto; private static volatile long extDurUs;
+    /* extOff: the offset wanted; extBase: the one the loaded source was made with (the rest is AudioShift's, live, until
+       the next seek loads it anew); extRate: film time per second of its sound (1: the same speed); extAuto: to be found
+       from the two lengths */
+    private static volatile int extFirst = -1; /* the first of its tracks in the list, -1 without one */
+    private static final java.util.concurrent.atomic.AtomicInteger extNote = new java.util.concurrent.atomic.AtomicInteger(); /* told once: 1 playing, 2 it did not open, 3 playing but of another length, 4 no sound in it, 5 not this film, 6 playing, its speed corrected */
+    private static int extSerial, ownTrack = -1, ownBack = -1; /* (the film's own track before, taken again when the other sound ends) */
+    private static int extTries, filmTries; private static long extErrAt;
+    /* rateMicro: the speed x 1 000 000; 0: found from the lengths the first time, kept after */
+    public static void audioFrom(final String url, final String lang, final int offMs, final int rateMicro) { run(() -> {
+        if (player == null || hasMedia != 1 || lastUrl == null || live) return;
+        boolean had = extUrl != null, same = had && extUrl.equals(url);
+        if (url == null || url.isEmpty()) { if (!had) return; extClear(); MainActivity.log("[audio] the film's own sound again"); reload(0); return; }
+        if (!had) ownTrack = audioCur;
+        double r = rateMicro > 0 ? AudioShift.eff(rateMicro / 1e6) : same ? extRate : 1; boolean rateSame = same && Math.abs(r - extRate) < 1e-9;
+        extUrl = url; extLang = lang == null ? "" : lang; extOff = offMs; extRate = r; extPicked = same && extPicked;
+        if (!same) { extNote.set(0); extDurUs = 0; extTries = filmTries = 0; extAuto = rateMicro <= 0; } else if (rateMicro > 0) extAuto = false;
+        if (rateSame && AudioShift.on) { AudioShift.liveUs = (extOff - extBase) * 1000L; MainActivity.log("[audio] the other file's sound moved to " + extOff + " ms (no load)"); return; } /* (the offset alone: the picture stays as it is) */
+        reload(same ? 900 : 0); }); }
+    public static int audioFromFirst() { return extFirst; }
+    public static int audioFromNote() { return extNote.getAndSet(0); }
+    public static int audioFromRate() { return extUrl == null ? 0 : (int) Math.round(extRate * 1e6); }
+    private static void extClear() { if (extUrl != null) ownBack = ownTrack; extUrl = null; extOff = extBase = 0; extRate = 1; extAuto = false; extFirst = -1; extPicked = false; extDurUs = 0; extSerial++; }
+    /* the film again from where it is, with the sources as they are now; several changes in a row: once */
+    private static void reload(int afterMs) { final int me = ++extSerial; ui.postDelayed(() -> {
+        if (me != extSerial || player == null || lastUrl == null || hasMedia != 1) return; reloadAt(Math.max(0, player.getCurrentPosition())); }, afterMs); }
+    private static void reloadAt(long at) {
+        MainActivity.log("[audio] the film loaded again at " + at / 1000 + " s" + (extUrl != null ? ", the sound from another file, " + extOff + " ms" + (extRate != 1 ? ", speed x" + extRate : "") : ""));
+        boolean go = player.getPlayWhenReady(); setSource(itemOf(lastUrl, false), at); player.setPlayWhenReady(go); player.prepare(); }
+    /* an error with the two files loaded. The other file's (its address is in the error): tried again twice, then the film
+       goes on with its own sound. The film's own or one whose file is not known: tried once with both, then it is the
+       film's error as ever. Its sound not decoded: the film's own sound. true: seen to here */
+    private static boolean extError(PlaybackException e) {
+        if (extUrl == null || lastUrl == null || hasMedia != 1) return false;
+        long now = android.os.SystemClock.elapsedRealtime(); if (now - extErrAt > 60000) extTries = filmTries = 0; extErrAt = now;
+        int who = -1; boolean bad = false; /* (bad: asking again would give the same) */
+        for (Throwable t = e; t != null && who < 0; t = t.getCause()) { Uri u = null;
+            if (t instanceof androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) { int c = ((androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) t).responseCode; if (c >= 400 && c < 500 && c != 408 && c != 429) bad = true; }
+            if (t instanceof androidx.media3.datasource.HttpDataSource.HttpDataSourceException) u = ((androidx.media3.datasource.HttpDataSource.HttpDataSourceException) t).dataSpec.uri;
+            else if (t instanceof androidx.media3.exoplayer.source.UnrecognizedInputFormatException) { u = ((androidx.media3.exoplayer.source.UnrecognizedInputFormatException) t).uri; bad = true; }
+            if (u != null) who = u.toString().equals(extUrl) ? 1 : 0; }
+        androidx.media3.exoplayer.ExoPlaybackException x = e instanceof androidx.media3.exoplayer.ExoPlaybackException ? (androidx.media3.exoplayer.ExoPlaybackException) e : null;
+        if (x != null && x.type == androidx.media3.exoplayer.ExoPlaybackException.TYPE_RENDERER) {
+            if (!AudioShift.other(x.rendererFormat)) return false; /* (the picture, or the film's own sound) */
+            MainActivity.log("[audio] the other file's sound can't be played here: the film's own again"); extNote.set(2); extClear(); reload(0); return true; }
+        if (who == 1) {
+            if (!bad && extTries < 2) { extTries++; MainActivity.log("[audio] the other file failed: tried again (" + extTries + " of 2)"); reload(1500); return true; }
+            MainActivity.log("[audio] the other file can't be read: the film's own sound again"); extNote.set(2); extClear(); reload(0); return true; }
+        if (!bad && filmTries < 1) { filmTries++; MainActivity.log("[audio] an error with two files loaded: both tried again"); reload(1500); return true; }
+        if (who < 0 && (x == null || x.type != androidx.media3.exoplayer.ExoPlaybackException.TYPE_SOURCE)) { extNote.set(2); extClear(); reload(0); return true; } /* (not known whose: the film alone, its own error comes again if it was that) */
+        return false; }
+    private static MediaItem itemOf(String url, boolean lv) { MediaItem.Builder b = new MediaItem.Builder().setUri(Uri.parse(url)); if (lv) b.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder().build()); return b.build(); }
+    private static void setSource(MediaItem film, long at) {
+        extBase = extOff; AudioShift.liveUs = 0; AudioShift.rate = extRate; AudioShift.on = extUrl != null;
+        if (extUrl == null) { if (at > 0) player.setMediaItem(film, at); else player.setMediaItem(film); return; }
+        MainActivity a = MainActivity.self; final int off = extOff;
+        DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true).setUserAgent("StremioOrigin/1.1 (Android TV)").setConnectTimeoutMs(20000).setReadTimeoutMs(30000);
+        /* (a file only: a stream in pieces, HLS or DASH, has no one clock to move and is refused as not read) */
+        androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory af = new androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(new DefaultDataSource.Factory(a, http),
+            new AudioFrom(new MkvSeekHead.Factory(new DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)), off * 1000L, extRate, us -> { if (us != C.TIME_UNSET && us > 0) extDurUs = us; }));
+        androidx.media3.exoplayer.source.MediaSource snd = new androidx.media3.exoplayer.source.FilteringMediaSource(af.createMediaSource(itemOf(extUrl, false)), C.TRACK_TYPE_AUDIO);
+        androidx.media3.exoplayer.source.MediaSource both = new androidx.media3.exoplayer.source.MergingMediaSource(true, false, msf.createMediaSource(film), snd);
+        if (at > 0) player.setMediaSource(both, at); else player.setMediaSource(both);
+    }
+    /* its tracks are known: the one in the wanted language taken (Spanish of Spain before Latin American), and what the
+       two lengths say told once: far apart, it is not this film; a little, another cut or another speed (25 against 23.976) */
+    private static int extScore(Format f, boolean plays) {
+        String l = nz(f.language).toLowerCase(java.util.Locale.ROOT), n = nz(f.label).toLowerCase(java.util.Locale.ROOT); int s = plays ? 100 : 0;
+        String w = extLang.toLowerCase(java.util.Locale.ROOT); try { if (!w.isEmpty()) w = androidx.media3.common.util.Util.normalizeLanguageCode(w); } catch (Throwable t) { }
+        int d = w.indexOf('-'); String w2 = d > 0 ? w.substring(0, d) : w;
+        if (!w2.isEmpty() && (l.equals(w2) || l.startsWith(w2 + "-"))) s += 40;
+        if (w2.equals("es")) { if (n.contains("castellano") || n.contains("espa") || n.contains("spain") || n.contains("european") || l.equals("es-es")) s += 20; if (n.contains("latin") || l.endsWith("-419") || l.endsWith("-mx") || l.endsWith("-la")) s -= 15; }
+        if (n.contains("comment") || n.contains("coment") || (f.roleFlags & (C.ROLE_FLAG_COMMENTARY | C.ROLE_FLAG_DESCRIBES_VIDEO)) != 0) s -= 30;
+        return s; }
+    private static void extPick() {
+        if (audioGroups.isEmpty()) return;
+        if (extUrl == null) { int k = ownBack; ownBack = -1; if (k >= 0 && k < audioGroups.size() && k != audioCur) select(1, k); return; }
+        if (extPicked) return;
+        if (extFirst < 0) { extPicked = true; extNote.set(4); MainActivity.log("[audio] the other file has no sound"); extClear(); reload(0); return; }
+        int best = -1, bs = Integer.MIN_VALUE; for (int i = extFirst; i < audioGroups.size(); i++) { Tracks.Group g = audioGroups.get(i); int k = audioIdx.get(i), s = extScore(g.getTrackFormat(k), g.isTrackSupported(k)); if (s > bs) { bs = s; best = i; } }
+        extPicked = true; long fd = player.getDuration(), ed = extDurUs / 1000; boolean known = fd != C.TIME_UNSET && fd > 0 && ed > 0; double k = known ? (double) fd / ed : 1;
+        MainActivity.log("[audio] the other file's track " + (best - extFirst + 1) + " of " + (audioGroups.size() - extFirst) + " (length " + ed / 1000 + " s, the film " + (known ? fd / 1000 : -1) + " s)");
+        if (k < 0.8 || k > 1.25) { extNote.set(5); extClear(); reload(0); return; }
+        select(1, best);
+        if (extAuto) { extAuto = false; double r = AudioShift.eff(extStd(k));
+            if (r != 1 && Math.abs(r - extRate) > 1e-9) { extRate = r; extNote.set(6); MainActivity.log("[audio] the other file is the film at another frame rate: its sound at x" + r); reload(0); return; } }
+        extNote.set(known && Math.abs(ed * extRate - fd) > 15000 ? 3 : 1); }
+    /* the two lengths say the other file is the same film at another frame rate (25 against 23.976 or 24): the speed that
+       undoes it, 1 when they say nothing of the kind. 24 against 23.976 (0.1 %) is less than what two cuts' logos differ
+       by, so it is never guessed: the viewer sets it */
+    private static double extStd(double k) {
+        final double F = 24000.0 / 1001; double[] c = { 25 / F, 25 / 24.0, F / 25, 24 / 25.0 }; int best = -1; double bd = 0.0025;
+        for (int i = 0; i < c.length; i++) { double d = Math.abs(k / c[i] - 1); if (d < bd) { bd = d; best = i; } }
+        if (best < 0) return 1;
+        if (best < 2 && fpsm > 0) best = Math.abs(fpsm - 24000) < Math.abs(fpsm - 23976) ? 1 : 0; /* (the film's own rate says which of the two) */
+        return c[best]; }
     public static void load(final String url, final long startMs, final boolean isLive) {
+        if (extUrl != null && (isLive || !url.equals(lastUrl))) extClear(); ownBack = -1;
         lastUrl = url; freed = false; loadAt = android.os.SystemClock.elapsedRealtime(); bufFrom = 0;
         MainActivity.log("[video] ev load (" + (isLive ? "live" : film ? "film" : "trailer") + (startMs > 0 ? ", from " + startMs / 1000 + " s" : "") + ")"); /* (never the address: it can carry a token) */
         droppedFilm = 0; state = 1; firstFrame = 0; hasMedia = 1; error = ""; hdr = ""; vw = vh = 0; pos = startMs; dur = 0; buf = 0; unsup = 0; seeking = 0; changed = 1;
@@ -270,21 +375,21 @@ public final class VideoPlane {
             MainActivity a = MainActivity.self;
             if (film) pb.clearViewportSizeConstraints(); else if (a != null) pb.setViewportSizeToPhysicalDisplaySize(a, true);
             selector.setParameters(pb);
-            MediaItem.Builder b = new MediaItem.Builder().setUri(Uri.parse(url));
-            if (isLive) b.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder().build());
-            player.setVolume(volTarget / 100f);
-            if (startMs > 0) player.setMediaItem(b.build(), startMs); else player.setMediaItem(b.build());
+            player.setVolume(volTarget / 100f); extPicked = false;
+            setSource(itemOf(url, isLive), startMs);
             player.setPlayWhenReady(true); player.prepare();
             cues(java.util.Collections.emptyList());
         });
     }
     public static void unload() {
-        state = 0; hasMedia = 0; firstFrame = 0; changed = 1; MainActivity.keepScreen(false); restoreMode();
+        extClear(); state = 0; hasMedia = 0; firstFrame = 0; changed = 1; MainActivity.keepScreen(false); restoreMode();
         run(() -> { if (player != null) { player.stop(); player.clearMediaItems(); } cues(java.util.Collections.emptyList()); });
     }
     public static void play() { wantPlay = true; run(() -> { if (player != null) { if (player.getPlaybackState() == Player.STATE_ENDED) player.seekTo(0); player.play(); } }); }
     public static void pause() { wantPlay = false; run(() -> { if (player != null) player.pause(); }); }
-    public static void seek(final long ms) { seeking = 1; pos = ms; run(() -> { if (player != null) player.seekTo(ms); }); }
+    public static void seek(final long ms) { seeking = 1; pos = ms; run(() -> { if (player == null) return;
+        if (extUrl != null && extBase != extOff && hasMedia == 1 && lastUrl != null) { extSerial++; reloadAt(Math.max(0, ms)); } /* (the other sound's offset changed since the load: the seek loads it with the whole of it) */
+        else player.seekTo(ms); }); }
     /* the volume, reached over easeMs (the trailer's sound fading in and out) */
     public static void volume(final int pct, final int easeMs) {
         volTarget = Math.max(0, Math.min(100, pct));
@@ -410,8 +515,7 @@ public final class VideoPlane {
         if (!freed || lastUrl == null) return; freed = false; final String u = lastUrl; final long at = freedPos; final boolean lv = live;
         MainActivity.log("[video] the app is seen again: the film loaded back at " + at / 1000 + " s, paused");
         ensure(); if (player == null) return;
-        MediaItem.Builder b = new MediaItem.Builder().setUri(Uri.parse(u)); if (lv) b.setLiveConfiguration(new MediaItem.LiveConfiguration.Builder().build());
-        player.setVolume(volTarget / 100f); if (at > 0 && !lv) player.setMediaItem(b.build(), at); else player.setMediaItem(b.build());
+        player.setVolume(volTarget / 100f); setSource(itemOf(u, lv), lv ? 0 : at);
         wantPlay = false; player.setPlayWhenReady(false); player.prepare(); cues(java.util.Collections.emptyList()); }); }
     static void onPause() { run(() -> { if (player != null && player.isPlaying()) { player.pause(); } }); }
     static void release() { run(() -> { if (player != null) { player.release(); player = null; }

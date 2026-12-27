@@ -156,6 +156,7 @@ static struct {
   Stream st; int nSubAddons; char subLang[24]; unsigned ytTok;
   /* the addons' subtitles (the stream's own, then each subtitles addon's), apart from the built-in list in ext */
   SubEntry *adx; int nAdx, adxLoading, adxTry; double adxRetryAt; unsigned adxReq;
+  struct { int on, off /* ms, the sound later (+) */, pick /* the sources tray chooses the sound's file */, ri /* its speed: AXR's row */, mem /* the one kept for this title: 0 not looked at, 1 its source awaited, 2 done */; char url[SB_URL_MAX], lang[24]; double infoTo, infoAt, memTo; Stream st; } ax; /* the sound of another source (audio tray) */
   /* tray */ struct { int kind; /* 0 none 1 eps 2 src 3 aud 4 subs 5 epsrc */ char tabs[40][48]; int ntabs, tab, seasonList[40], season; int zone; /* 0 row 1 tabs 2 cols */ TItem row[MAXROW]; int n, idx, onBtn; TCol cols[4]; int ncols, c, r[4]; char title[300], epvid[SB_VID]; int backIdx, backTab; Mo open, openA; float ox, oy; Mo rowX, tabsX, colY[4], ringX, ringY, ringA, plY[4], plA[4]; float ringW, ringH; int loading; int armed; } tray;
   /* the sources tray's lists: one per addon serving the video (in the user's order), all asked as it opens; each stream
      read once as it comes (best_facts), the best fit for this TV among them all */
@@ -715,6 +716,60 @@ static void show_pref_aud(const char *lang, const char *name) {
   int asSettings = *dw && lang_match(lang, dw); show_pref_put("al", asSettings || !*lang ? NULL : lang); show_pref_put("an", asSettings || !name || !*name ? NULL : name);
   fprintf(stderr, "[audio] %s for this show\n", asSettings ? "as the settings say" : "kept");
 }
+static const char *aud_want(void);
+static int ax_is_p2p(const Stream *s) { return s->p2p || !strncmp(s->url, "p2p://", 6); } /* (one torrent at a time in the engine: only web files can lend their sound) */
+/* a source whose words say it has the wanted language: listed first when choosing the sound's file */
+static int ax_says(const Stream *s, const char *lang) {
+  static const char *const ES[] = { "castellano", "espa\xc3\xb1ol", "espanol", "spanish", "\xf0\x9f\x87\xaa\xf0\x9f\x87\xb8", NULL }; if (strncmp(lang, "es", 2) && strncmp(lang, "spa", 3)) return 0;
+  const char *f[3] = { s->name, s->title, s->filename }; for (int i = 0; i < 3; i++) for (int k = 0; ES[k]; k++) if (strcasestr(f[i], ES[k])) return 1;
+  return 0; }
+static const char *ax_lang(void) { const char *w = aud_want(); return *w ? w : i18n_lang(); }
+/* its speed: the film's seconds per second of its sound x 1 000 000 (the frame rate its file was made at -> the film's) */
+static const struct { int micro; const char *lb; } AXR[] = { { 1000000, "" }, { 1042708, "25 \xe2\x86\x92 23.976" }, { 1041667, "25 \xe2\x86\x92 24" }, { 959040, "23.976 \xe2\x86\x92 25" }, { 960000, "24 \xe2\x86\x92 25" }, { 1001000, "24 \xe2\x86\x92 23.976" }, { 999001, "23.976 \xe2\x86\x92 24" } };
+#define AXR_N ((int)(sizeof AXR / sizeof AXR[0]))
+static int ax_ri(int micro) { int b = 0; for (int i = 1; i < AXR_N; i++) if (abs(AXR[i].micro - micro) < abs(AXR[b].micro - micro)) b = i; return abs(AXR[b].micro - micro) < 300 ? b : 0; }
+/* ---- the other sound kept for the title: the pair of sources (the picture's, the sound's), the offset and the speed.
+   A film (or the same episode) opened again from the same source takes it back by itself; another episode of the show
+   takes it when its picture is of the same group (bingeGroup) and a source of the sound's group is among its sources.
+   "Remove the other audio" forgets it ---- */
+static void srcs_begin(const char *vid);
+static const char *ax_key(void) { return P.id[0] ? P.id : P.vid; }
+static void ax_forget(void) { cJSON *a = store_node("axMem"); if (!cJSON_IsObject(a) || !cJSON_GetObjectItemCaseSensitive(a, ax_key())) return; cJSON *n = cJSON_Duplicate(a, 1); cJSON_DeleteItemFromObjectCaseSensitive(n, ax_key()); store_set_node("axMem", n); }
+static void ax_save(void) { if (!P.ax.on || !*ax_key() || P.isTrailer) return;
+  cJSON *a = store_node("axMem"); cJSON *n = cJSON_IsObject(a) ? cJSON_Duplicate(a, 1) : cJSON_CreateObject(); cJSON_DeleteItemFromObjectCaseSensitive(n, ax_key());
+  while (cJSON_GetArraySize(n) >= 200) cJSON_DeleteItemFromArray(n, 0); /* (the oldest go) */
+  cJSON *o = cJSON_CreateObject(); cJSON_AddStringToObject(o, "vid", P.vid); cJSON_AddStringToObject(o, "v", P.st.url); cJSON_AddStringToObject(o, "vb", P.st.binge);
+  cJSON_AddStringToObject(o, "a", P.ax.st.url); cJSON_AddStringToObject(o, "ah", P.ax.st.hdrs); cJSON_AddStringToObject(o, "ar", P.ax.st.rhdrs); cJSON_AddStringToObject(o, "ab", P.ax.st.binge);
+  cJSON_AddNumberToObject(o, "off", P.ax.off); cJSON_AddNumberToObject(o, "ri", P.ax.ri); cJSON_AddItemToObject(n, ax_key(), o); store_set_node("axMem", n); }
+static void ax_begin(const Stream *s, int off, int ri, int kept) {
+  char u[SB_URL_MAX]; snprintf(u, sizeof u, "%s", s->url); if ((s->hdrs[0] || s->rhdrs[0]) && !strncmp(s->url, "http", 4)) hproxy_url(s->url, s->hdrs, s->rhdrs, u, sizeof u);
+  snprintf(P.ax.lang, sizeof P.ax.lang, "%s", ax_lang()); snprintf(P.ax.url, sizeof P.ax.url, "%s", u); P.ax.off = off; P.ax.ri = ri; if (&P.ax.st != s) P.ax.st = *s;
+  if (!video_audio_from(P.ax.url, P.ax.lang, off, kept ? AXR[ri].micro : 0)) { if (!kept) toast(T("This source can’t take another one’s audio"), 4000, NULL); return; }
+  P.ax.on = 1; P.ax.mem = 2; P.autoAudDone = 1; P.curAud = -1; P.infoKey[0] = 0; toast(kept ? T("The other source’s audio, as last time…") : T("Loading the other source’s audio…"), 4000, NULL); fprintf(stderr, "[audio] another source's sound asked for (%s%s)\n", P.ax.lang, kept ? ", kept from last time" : ""); }
+static void ax_start(const Stream *s) { ax_begin(s, 0, 0, 0); }
+static void ax_over(void) { P.ax.infoTo = now_() + 6; P.ax.on = 0; P.ax.off = 0; P.ax.ri = 0; P.ax.url[0] = 0; P.curAud = -1; P.infoKey[0] = 0; }
+static void ax_mem_tick(void) {
+  if (P.ax.mem == 2 || P.ax.on) return; if (P.isTrailer || !P.started || !video_audio_from_ok() || video_time() <= 0) return;
+  cJSON *a = store_node("axMem"); const cJSON *o = cJSON_IsObject(a) ? cJSON_GetObjectItemCaseSensitive(a, ax_key()) : NULL; if (!o) { P.ax.mem = 2; return; }
+  const char *v = js_str(o, "v", ""), *vb = js_str(o, "vb", ""), *ab = js_str(o, "ab", ""), *au = js_str(o, "a", ""); const cJSON *jo = cJSON_GetObjectItemCaseSensitive(o, "off"), *jr = cJSON_GetObjectItemCaseSensitive(o, "ri");
+  int off = cJSON_IsNumber(jo) ? (int)jo->valuedouble : 0, ri = cJSON_IsNumber(jr) ? (int)jr->valuedouble : 0; if (ri < 0 || ri >= AXR_N) ri = 0;
+  if (P.ax.mem == 0) {
+    if (*au && !strcmp(v, P.st.url)) { Stream st; memset(&st, 0, sizeof st); snprintf(st.url, sizeof st.url, "%s", au); snprintf(st.hdrs, sizeof st.hdrs, "%s", js_str(o, "ah", "")); snprintf(st.rhdrs, sizeof st.rhdrs, "%s", js_str(o, "ar", "")); snprintf(st.binge, sizeof st.binge, "%s", ab);
+      P.ax.mem = 2; ax_begin(&st, off, ri, 1); return; }
+    if (!strcmp(P.type, "series") && *vb && *ab && !strcmp(vb, P.st.binge) && strcmp(js_str(o, "vid", ""), P.vid)) { P.ax.mem = 1; P.ax.memTo = now_() + 40; srcs_begin(P.vid); return; } /* (another episode: its sources asked for) */
+    P.ax.mem = 2; return; }
+  int waiting = 0; for (int g = 0; g < P.srcs.ng; g++) { if (P.srcs.g[g].st < 2) { waiting = 1; continue; }
+    for (int i = 0; i < P.srcs.g[g].n; i++) { const Stream *s = &P.srcs.g[g].items[i]; if (s->url[0] && !ax_is_p2p(s) && !strcmp(s->binge, ab) && strcmp(s->url, P.st.url)) { Stream st = *s; P.ax.mem = 2; ax_begin(&st, off, ri, 1); return; } } }
+  if (!waiting || now_() > P.ax.memTo) P.ax.mem = 2; }
+static void ax_tick(void) {
+  if (P.ax.infoTo > 0) { double t = now_(); if (t > P.ax.infoTo) P.ax.infoTo = 0; else if (t - P.ax.infoAt > 0.7) { P.ax.infoAt = t; P.infoKey[0] = 0; } } /* (the info line read again while the film's own tracks come back) */
+  ax_mem_tick();
+  if (!P.ax.on) return; int n = video_audio_from_note(); if (!n) return;
+  if (n == 6) P.ax.ri = ax_ri(video_audio_from_rate());
+  if (n == 1 || n == 3 || n == 6) { P.curAud = -1; P.infoKey[0] = 0; ax_save();
+    toast(n == 1 ? T("Picture and audio from two sources") : n == 6 ? T("The other version runs at another frame rate: its audio’s speed corrected") : T("The two versions differ in length: the audio may drift"), n == 1 ? 3000 : 7000, NULL); }
+  else { ax_over(); toast(n == 4 ? T("The other source has no audio") : n == 5 ? T("The other source isn’t this film (its length doesn’t match)") : T("The other source’s audio couldn’t be opened"), 5000, NULL); }
+  refresh_tray(3); }
 static const char *aud_want(void) { const char *al = js_str(show_pref(), "al", NULL); if (al && *al) return al; return aud_setting(); }
 static void auto_sub_(void);
 static void auto_sub(void) { inAuto = 1; auto_sub_(); inAuto = 0; } /* (what set_emb_sub parks from here is the app's own choice) */
@@ -917,6 +972,13 @@ static void sync_tick(void) {
 }
 
 /* ---- audio ---- */
+/* the sound of another source under this film's picture (Android TV: VideoPlane.audioFrom); elsewhere not offered */
+__attribute__((weak)) int video_audio_from(const char *url, const char *lang, int offMs, int rateMicro) { (void)url; (void)lang; (void)offMs; (void)rateMicro; return 0; }
+__attribute__((weak)) int video_audio_from_rate(void) { return 0; }
+__attribute__((weak)) int video_audio_from_ok(void) { return 0; }
+__attribute__((weak)) int video_audio_from_first(void) { return -1; }
+__attribute__((weak)) int video_audio_from_note(void) { return 0; }
+static int ax_can(void) { return !P.isTrailer && !P.liveStream && P.live && video_audio_from_ok(); }
 static void set_audio(int i) { P.curAud = i; video_select_audio(i); P.infoKey[0] = 0; }
 /* ---- sound this TV can't decode: DTS where it was seen failing (or not yet seen playing), TrueHD always (passed
    through to a receiver only), and any codec the TV refused on this stream (error 200: the picture plays on) ---- */
@@ -1131,6 +1193,7 @@ static void dts_conv_failed(const char *why) { /* the converted stream didn't pl
    the reason is said once and the picture plays on */
 static void dts_tick(void) {
   if (P.dts.conv) { dts_conv_tick(); return; }
+  if (P.ax.on) return; /* (another source's sound: this file's own needs no conversion) */
   if (!P.dts.dvTried && mkv_listed(mkv) && dv7_convert("read in the file's head")) return;
   if (P.isTrailer || P.dts.gaveUp) return;
   /* #43: a 2025 LG set may leave a file's DTS / TrueHD tracks out of its own list (or name them otherwise) and play the
@@ -1709,15 +1772,17 @@ static int src_playing(int *g, int *i) { if (P.tray.kind != 2 && P.tray.kind != 
   return 0; }
 static int srcPG = -1, srcPI = -1; /* (the one playing, as the rows were laid out: its tag goes on it alone) */
 /* an addon's streams in its own order, the ones that won't play on this TV after the rest */
-static void src_add_group(int g) { int all = P.tray.tab == 0; /* (on All, what is pinned on top is not listed again) */
+static void src_add_group(int g) {
+  if (P.ax.pick) { const char *w = ax_lang(); for (int pass = 0; pass < 2; pass++) for (int i = 0; i < P.srcs.g[g].n; i++) { const Stream *s = &P.srcs.g[g].items[i]; if (s->url[0] && !ax_is_p2p(s) && !(g == srcPG && i == srcPI) && ax_says(s, w) == !pass) sr_add(3, g, i); } return; }
+  int all = P.tray.tab == 0; /* (on All, what is pinned on top is not listed again) */
   for (int pass = 0; pass < 2; pass++) for (int i = 0; i < P.srcs.g[g].n; i++) if (P.srcs.g[g].items[i].url[0] && !!P.srcs.g[g].f[i].out == pass) {
     if (all && ((g == srcPG && i == srcPI) || (g == P.srcs.bg && i == P.srcs.bi))) continue; sr_add(3, g, i); } }
 static void src_rows(void) {
   int fk = -1, fg = -1, fi = -1; if (SR.moved && src_focusable(SR.idx)) { fk = SR.r[SR.idx].k; fg = SR.r[SR.idx].g; fi = SR.r[SR.idx].i; }
   SR.n = 0; int tab = P.tray.tab, pg = -1, pi = -1, playing = src_playing(&pg, &pi); srcPG = playing ? pg : -1; srcPI = playing ? pi : -1;
   if (tab == 0) { /* All: what plays now, the best fit, then every addon under its name */
-    if (playing) sr_add(6, pg, pi);
-    if (P.srcs.bg >= 0 && !(playing && pg == P.srcs.bg && pi == P.srcs.bi)) sr_add(7, P.srcs.bg, P.srcs.bi);
+    if (playing && !P.ax.pick) sr_add(6, pg, pi);
+    if (!P.ax.pick && P.srcs.bg >= 0 && !(playing && pg == P.srcs.bg && pi == P.srcs.bi)) sr_add(7, P.srcs.bg, P.srcs.bi);
     for (int g = 0; g < P.srcs.ng; g++) { int st = P.srcs.g[g].st; if (st == 3) continue; sr_add(5, g, -1);
       if (st <= 1) { sr_add(1, g, 0); sr_add(1, g, 1); } else src_add_group(g); }
     int any = 0; for (int i = 0; i < SR.n; i++) if (SR.r[i].k != 0) any = 1; if (!any) sr_add(0, -1, 0); }
@@ -1737,6 +1802,7 @@ static void src_rows(void) {
 static void src_choose(int i) {
   if (!src_focusable(i)) return; SRow r = SR.r[i];
   if (r.k == 6) { close_tray(); return; } /* (the one playing: nothing to change) */
+  if (P.ax.pick) { Stream a = P.srcs.g[r.g].items[r.i]; close_tray(); ax_start(&a); return; } /* (only its sound: the picture stays) */
   int same = P.tray.kind == 2; char v[SB_VID]; snprintf(v, sizeof v, "%s", same ? P.vid : P.tray.epvid); Stream s = P.srcs.g[r.g].items[r.i]; play_stream(&s, v, same && !wrong_file() ? video_time() : 0); /* (#102: not this film: the next source from the kept place) */
 }
 /* an episode not aired yet (its date after today): nothing to give away, and no still to blur */
@@ -1747,6 +1813,17 @@ static int ep_unaired(const cJSON *e) { const char *rel = js_str(e, "released", 
 #define STUDIO_TAB 1 /* a TV (and a computer): Player Studio its own tab, last */
 #endif
 static int studio_tab_on(void) { int k = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; return STUDIO_TAB && k == 4 && !P.isTrailer && P.tray.ntabs > 1 && P.tray.tab == P.tray.ntabs - 1; } /* (the subtitles tray on its Player Studio tab) */
+static void ax_chip(const char *lb, const char *sub, const char *u, float d) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); if (!x) return; x->tool = 1; x->i = -1; x->d = d; snprintf(x->lb, 200, "%s", lb); snprintf(x->sub, 120, "%s", sub); snprintf(x->u, 1024, "%s", u); }
+static void ax_chips(void) { if (!ax_can()) return;
+  if (P.ax.on) { char o[32]; snprintf(o, sizeof o, "%+.1f s", P.ax.off / 1000.0);
+    ax_chip("\xe2\x88\x92" "0.1 s", T("Audio earlier"), "axoff", -100); ax_chip("+0.1 s", T("Audio later"), "axoff", 100);
+    ax_chip("\xe2\x88\x92" "1 s", T("Audio earlier"), "axoff", -1000); ax_chip("+1 s", T("Audio later"), "axoff", 1000);
+    ax_chip(T("Audio speed"), P.ax.ri ? T(AXR[P.ax.ri].lb) : T("The same as the film"), "axspd", 0);
+    ax_chip(T("Remove the other audio"), T1("Now: {n}", "n", o), "axdel", 0); }
+  ax_chip(T("Audio from another source"), T("The picture stays as it is"), "axopen", 0); }
+static void ax_rows(int sel) { int first = video_audio_from_first(); if (!P.ax.on || first < 0) return; VidTrack ts[48]; int n = video_audio_tracks(ts, 48);
+  for (int i = 0; i < n; i++) if (ts[i].idx >= first) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); if (!x) return; const char *ln = lang_name(ts[i].lang);
+    snprintf(x->lb, 200, "%s", *ln ? ln : ts[i].lang[0] ? ts[i].lang : T("Audio")); snprintf(x->sub, 120, "%.60s \xc2\xb7 %s", ts[i].name, T("other source")); x->i = ts[i].idx; x->on = ts[i].idx == sel; } }
 static void tray_data(void) {
   struct { int kind; } t = { P.tray.kind }; P.tray.ntabs = 0; P.tray.n = 0; cols_clear(); P.tray.title[0] = 0;
   if (t.kind == 4) { /* subtitles: four columns; with subtitles addons installed (or subtitles the stream carried), a second tab lists theirs by language */
@@ -1817,6 +1894,7 @@ static void tray_data(void) {
   } else if (t.kind == 3 && P.dts.conv) { snprintf(P.tray.title, 300, "%s", T("Audio")); MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16), on = P.dts.convOrd;
     /* converted here: the file's own tracks (another one is converted from the same moment) */
     if (on < 0) for (int i = 0; i < m; i++) if (aud_kind(ma[i].codec)) { on = i; break; }
+    int axS = P.curAud >= 0 ? P.curAud : video_audio_current(), axF = video_audio_from_first(); if (P.ax.on && axF >= 0 && axS >= axF) on = -1; /* (the other source's sound plays) */
     /* (with the picture converted too: every track the stream can carry, the ones this TV can't decode as Dolby Digital) */
     for (int i = 0; i < m; i++) { int asIs = P.dts.dv && !mkv_aud_bad(&ma[i]) && aud_copyable(ma[i].codec); if (!asIs && !aud_kind(ma[i].codec)) continue;
       TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); const char *ln = lang_name(ma[i].lang);
@@ -1824,13 +1902,16 @@ static void tray_data(void) {
       if (asIs) { VidTrack v; memset(&v, 0, sizeof v); snprintf(v.codec, sizeof v.codec, "%s", ma[i].codec); v.channels = ma[i].channels; aud_label(&v, x->sub, 120); }
       else snprintf(x->sub, 120, "%s", ma[i].channels >= 6 ? T("Dolby Digital 5.1 (converted)") : T("Dolby Digital 2.0 (converted)"));
       x->i = 1000 + i; x->on = i == on; }
-    if (!P.tray.n) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); snprintf(x->lb, 200, "%s", T("Dolby Digital 5.1 (converted)")); x->i = 1000 + on; x->on = 1; }
+    if (!P.tray.n) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); snprintf(x->lb, 200, "%s", T("Dolby Digital 5.1 (converted)")); x->i = 1000 + (on < 0 ? 0 : on); x->on = on >= 0 || !P.ax.on; }
+    ax_rows(axS); ax_chips();
   } else if (t.kind == 3) { snprintf(P.tray.title, 300, "%s", T("Audio")); VidTrack ts[16]; int n = aud_list(ts, 16); int sel = P.curAud >= 0 ? P.curAud : video_audio_current();
     /* the language is the name; the format (AC3 5.1, EAC3 Atmos...) the line under it */
-    for (int i = 0; i < n; i++) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); const char *ln = lang_name(ts[i].lang);
+    int axF = P.ax.on ? video_audio_from_first() : -1;
+    for (int i = 0; i < n; i++) { if (axF >= 0 && ts[i].idx >= axF) continue; TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); const char *ln = lang_name(ts[i].lang);
       if (*ln) snprintf(x->lb, 200, "%s", ln); else if (ts[i].lang[0]) snprintf(x->lb, 200, "%s", ts[i].lang); else { char k[8]; snprintf(k, sizeof k, "%d", i + 1); snprintf(x->lb, 200, "%s %s", T("Audio"), k); }
       if (ts[i].name[0] && strcmp(ts[i].name, x->lb)) snprintf(x->sub, 120, "%s", ts[i].name); x->i = ts[i].idx; x->on = ts[i].idx == sel; }
     if (!n) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 0); snprintf(x->lb, 200, "%s", T("None")); }
+    ax_rows(sel); ax_chips();
   } else if (t.kind == 6) { snprintf(P.tray.title, 300, "%s", T("Channels")); /* the line-up: a card each, the one playing marked */
     for (int i = 0; i < live_lineup_n() && P.tray.n < MAXROW; i++) { const LiveCh *c = live_lineup_item(i); TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 2);
       snprintf(x->lb, 200, "%s", c->name); snprintf(x->th, 512, "%s", c->poster); x->i = i; x->on = !strcmp(c->id, P.id); }
@@ -1854,7 +1935,7 @@ static void tray_data(void) {
       x->on = !strcmp(js_str(e, "id", ""), P.vid);
       if (sp) { int k = 0, w = 0; const cJSON *q; cJSON_ArrayForEach(q, P.videos) { if (q == e) { w = k < WATCH_MAX && wf[k]; break; } k++; } x->hid = !x->on && (!ep_unaired(e) || (*js_str(e, "thumbnail", "") && spoil_blurable(x->th))) && spoil_hidden(P.id, js_str(e, "id", ""), w, P.next.has ? P.next.vid : NULL); } } /* (no still: nothing to blur, never a grey card) */
   } else if (t.kind == 2 || t.kind == 5) {
-    if (t.kind == 2) snprintf(P.tray.title, 300, "%s", T("Sources"));
+    if (t.kind == 2) snprintf(P.tray.title, 300, "%s", P.ax.pick ? T("Audio from another source") : T("Sources"));
     srcs_begin(t.kind == 5 ? P.tray.epvid : P.vid); src_tabs(); src_rows();
   }
 }
@@ -1879,7 +1960,9 @@ static void render_tray(int fresh) {
   tm_after();
 }
 static int subTab; /* the subtitle tab last used (kept while the app runs) */
+static int axPick; /* (the next sources tray picks the sound's file) */
 static void open_tray(int kind) {
+  P.ax.pick = kind == 2 && axPick; axPick = 0;
   if (kind != 2 && kind != 5) srcs_free(); else { mo_set(&SR.y, 0); mo_set(&SR.plA, 0); P.tray.tab = 0; SR.moved = 0; }
   P.mode = 2; memset(&P.tray.row, 0, sizeof P.tray.row); P.tray.kind = kind; P.tray.idx = -1; P.tray.zone = 0; P.tray.onBtn = 0; P.tray.n = 0; P.tray.ntabs = 0;
   if (kind == 1) P.tray.season = season_of(P.vid);
@@ -1909,6 +1992,12 @@ static void adjust(const char *k) {
 }
 static void choose(TItem *it) {
   if (!it || it->grey) return; /* (greyed: these subtitles can't take it; the line under says why) */
+  if (it->k == 4 && it->tool && P.tray.kind == 3) { /* the sound of another source */
+    if (!strcmp(it->u, "axopen")) { axPick = 1; open_tray(2); }
+    else if (!strcmp(it->u, "axoff")) { P.ax.off += (int)it->d; if (P.ax.off > 600000) P.ax.off = 600000; if (P.ax.off < -600000) P.ax.off = -600000; video_audio_from(P.ax.url, P.ax.lang, P.ax.off, 0); ax_save(); render_tray(0); }
+    else if (!strcmp(it->u, "axspd")) { P.ax.ri = (P.ax.ri + 1) % AXR_N; video_audio_from(P.ax.url, P.ax.lang, P.ax.off, AXR[P.ax.ri].micro); ax_save(); render_tray(0); }
+    else if (!strcmp(it->u, "axdel")) { video_audio_from("", "", 0, 0); ax_forget(); ax_over(); close_tray(); }
+    return; }
   if (it->k == 4 && P.tray.kind == 4) {
     if (!strncmp(it->u, "lang:", 5)) { snprintf(P.subLang, sizeof P.subLang, "%s", it->u + 5); render_tray(0); if (P.tray.ncols > 1) { int r = first_on(P.tray.cols[1].items, P.tray.cols[1].n); if (r >= 0) { P.tray.c = 1; P.tray.r[1] = r; } } } /* its subtitles: the focus goes over */
     else if (it->tool && !strcmp(it->u, "assstyle")) { int on = strcmp(store_get("subsAssStyle", "styled"), "plain") != 0; store_set("subsAssStyle", on ? "plain" : "styled"); sound_play(SND_TOGGLE); fprintf(stderr, "[subs] styled %s (the tray)\n", on ? "off" : "on"); refresh_tray(4); } /* (ass_sync takes it on the next frame: styled tried again, the lines kept as read) */
@@ -1921,6 +2010,7 @@ static void choose(TItem *it) {
     if (P.dts.conv == 2 && ord != P.dts.convOrd && ord >= 0) { P.dts.convOrd = ord; P.dts.conv = 1; P.dts.convAt = video_time(); P.dts.convT0 = now_();
       int fl = conv_flags(ord); P.dts.copyA = !!(fl & HC_COPYAUDIO);
       video_unload(); P.live = 0; P.liveT0 = 0; hls_conv_start(P.url, ord, fl); fprintf(stderr, "[dts] audio track %d instead (%s)\n", ord, P.dts.copyA ? "copied" : "converted"); }
+    else if (P.ax.on && ord == P.dts.convOrd) set_audio(0); /* (back from the other source's sound to the converted one) */
     render_tray(0); }
   else if (it->k == 4 && P.tray.kind == 3 && it->i == (P.curAud >= 0 ? P.curAud : video_audio_current())) { /* the track that already plays (the only one, often): nothing to switch, the tray closes; still the show's choice from now on (from Android TV's 10c87a66) */
     P.autoAudDone = 1; { VidTrack ts[16]; int n = video_audio_tracks(ts, 16); for (int i = 0; i < n; i++) if (ts[i].idx == it->i) show_pref_aud(ts[i].lang, ts[i].name); } fprintf(stderr, "[audio] the track playing chosen again: the tray closes\n"); close_tray(); }
@@ -2770,7 +2860,7 @@ void player_tick(float dt) {
     if (mkv) mkv_set_pos(mkv, t, b > t ? b - t : -1);
     if (mkv && !P.isTrailer) prevspike_tick(mkv, vs == VID_PLAYING && P.live, t, b > t ? b - t : -1); /* (SB_PREVSPIKE only: seek previews measured) */
     { char sk[300]; snprintf(sk, sizeof sk, "%s|%s|%.0f|%.0f", P.id, P.vid, P.size, dur()); sp_player_tick(P.isTrailer || P.isP2p ? NULL : prev_src_pick(), sk, 0, live_bcast() || !strcmp(P.type, "tv") || !strcmp(P.type, "channel"), t, dur(), b > t ? b - t : -1, (vs == VID_BUFFERING || vs == VID_LOADING) && !P.pw.on, paused() || P.pw.on); } /* seek previews: what plays and how it goes (a debrid or direct file only: never a torrent on a TV) */
-    dts_tick();
+    ax_tick(); dts_tick();
     if (!P.isTrailer && (!P.embKnown || !P.mkvTracksOk || mkv_state(mkv) == MKV_FALLBACK)) load_emb_tracks(); /* until the file's list settles (the TV's own list may come late) */
     if (P.isP2p) { p2p_pace(vs == VID_PLAYING, vs == VID_BUFFERING || vs == VID_LOADING, dur()); char ln[160]; int has = p2p_peer_line(ln, sizeof ln); snprintf(P.p2pLine, sizeof P.p2pLine, "%s", has ? ln : "");
       int waiting = (vs == VID_BUFFERING || vs == VID_LOADING) && !paused(); const char *why = p2p_wait_reason(waiting); /* one short reason under the ring once the wait is long */
@@ -3401,7 +3491,7 @@ static float item_w(TItem *it, int ak) {
   if (it->k == 0) return it->ww = 20 + text_width(it->lb, 24, 400, 0) + (it->spin ? 34 : 0);
   if (it->k == 2) return 336; if (it->k == 3) return 400;
   float tw = text_width(it->lb, 27, 700, 0), sw = it->sub[0] ? text_width(it->sub, 23, 600, 0) : 0; /* (a chip's two lines: the wider one) */
-  float w = 20 + (it->tool ? 0 : 36) + (tw > sw ? tw : sw) + (it->vl[0] ? 16 + text_width(it->vl, 22, it->vwt ? it->vwt : 700, 0) : 0) + (it->tag[0] ? 14 + 20 + text_width(it->tag, 19, 700, 0.6f) : 0) + (it->sw ? 14 + 22 : 0) + 28; (void)ak;
+  float w = 20 + (it->tool ? 8 : 44) + (tw > sw ? tw : sw) + (it->vl[0] ? 16 + text_width(it->vl, 22, it->vwt ? it->vwt : 700, 0) : 0) + (it->tag[0] ? 14 + 20 + text_width(it->tag, 19, 700, 0.6f) : 0) + (it->sw ? 14 + 22 : 0) + 28; (void)ak;
   return it->ww = w < 240 ? 240 : w;
 }
 /* the "Playing" tag, upper-cased and measured once per language */
