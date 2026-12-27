@@ -101,6 +101,16 @@ int video_audio_current(void) { JNIEnv *e = atv_env(); jmethodID m = atv_method(
 void video_select_audio(int idx) { JNIEnv *e = atv_env(); jmethodID m = atv_method(e, VP, "select", "(II)V"); if (m) { (*e)->CallStaticVoidMethod(e, atv_class(e, VP), m, (jint)1, (jint)idx); atv_check(e); } }
 void video_select_text(int idx) { JNIEnv *e = atv_env(); jmethodID m = atv_method(e, VP, "select", "(II)V"); if (m) { (*e)->CallStaticVoidMethod(e, atv_class(e, VP), m, (jint)3, (jint)idx); atv_check(e); } }
 
+/* the sound of another file (VideoPlane.audioFrom); not over a stream whose seeks are loads (its clock is not the film's) */
+int video_audio_from_ok(void) { return !timed.on && !liveSrc && V.media != 0; }
+int video_audio_from(const char *u, const char *lang, int offMs, int rateMicro) { if (!video_audio_from_ok()) return 0;
+  JNIEnv *e = atv_env(); jmethodID m = atv_method(e, VP, "audioFrom", "(Ljava/lang/String;Ljava/lang/String;II)V"); if (!m) return 0;
+  jstring s = (*e)->NewStringUTF(e, u), l = (*e)->NewStringUTF(e, lang); (*e)->CallStaticVoidMethod(e, atv_class(e, VP), m, s, l, (jint)offMs, (jint)rateMicro); int ok = atv_check(e); (*e)->DeleteLocalRef(e, s); (*e)->DeleteLocalRef(e, l); return ok; }
+static int vget_i(const char *name, int dflt) { JNIEnv *e = atv_env(); jmethodID m = atv_method(e, VP, name, "()I"); if (!m) return dflt; int r = (*e)->CallStaticIntMethod(e, atv_class(e, VP), m); return atv_check(e) ? r : dflt; }
+int video_audio_from_first(void) { return vget_i("audioFromFirst", -1); }
+int video_audio_from_note(void) { return vget_i("audioFromNote", 0); }
+int video_audio_from_rate(void) { return vget_i("audioFromRate", 0); }
+
 /* the picture's place: layout units (1920x1080) to the screen's pixels on the Java side (it knows the view's size) */
 static void place(float sx, float sy, float sw, float sh, float x, float y, float w, float h) {
   JNIEnv *e = atv_env(); jmethodID m = atv_method(e, VP, "place", "(FFFFFFFF)V"); if (!m) return;

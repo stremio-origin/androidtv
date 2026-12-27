@@ -37,6 +37,16 @@ int    video_hdr(char *out, int cap);  /* the HDR type the TV reports for the st
 int    video_audio_tracks(VidTrack *out, int max);
 int    video_audio_current(void);
 void   video_select_audio(int idx);
+/* the sound of a second file under this one's picture (weak in player.c: not offered): url "" ends it; lang the wanted
+   language; offMs the sound later (+) or earlier (-); rateMicro its speed, the film's seconds per second of it x 1 000 000
+   (0: found from the two lengths the first time, kept after). 0 when it can't be done now. first: its first track in
+   the audio list, -1 without; note: told once: 1 plays, 2 not opened, 3 plays but of another length, 4 no sound, 5 not
+   this film, 6 plays with its speed corrected (rate: the one in use, 0 without another sound) */
+int    video_audio_from(const char *url, const char *lang, int offMs, int rateMicro);
+int    video_audio_from_rate(void);
+int    video_audio_from_ok(void);
+int    video_audio_from_first(void);
+int    video_audio_from_note(void);
 int    video_text_tracks(VidTrack *out, int max);  /* subtitle tracks inside the file (the platform renders them) */
 void   video_select_text(int idx);                 /* -1 = off */
 /* where the picture goes, in layout units; it is kept inside the screen (a TV's video plane goes black
